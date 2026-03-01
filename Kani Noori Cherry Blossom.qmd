@@ -1,0 +1,272 @@
+---
+title: "Peak Bloom Prediction Demo"
+author: "Kani Noorir"
+date: "02/28/2026"
+lang: en-US
+format:
+  html:
+    embed-resources: true
+---
+
+```{r}
+#Used Assistance of AI for this assignment
+#| label: setup
+#| include: false
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, error = FALSE, 
+                      message = FALSE,
+                      fig.align = 'center',
+                      out.width = '80%')
+```
+
+
+## Instructions
+
+In this analysis we demonstrate a simple way of predicting the peak bloom date over the next decade for all five locations required by the competition.
+The models are simple in that they only use the past bloom dates observed at each location---no other covariates or additional information are considered.
+At the end of this document ([Appendix A](#appendix-rnoaa)), we demonstrate a simple way to get historic temperature data for the four locations via the [NOAA web API](https://www.ncdc.noaa.gov/cdo-web/).
+
+For this demo analysis we are using methods from the _tidyverse_ of R packages.
+They can be installed via
+
+```{r}
+#| eval: false
+install.packages('tidyverse')
+install.packages(c("tidyverse","lubridate","httr2","jsonlite","zoo"))
+```
+
+and then loaded via
+
+```{r}
+library(tidyverse)
+```
+
+
+## Loading the data
+
+The data for the five sites is provided as a simple text file in CSV format.
+Each file contains the dates of the peak bloom of the cherry trees at the respective site, alongside the geographical location of the site.
+
+The six columns in each data file are
+
+* _location_ a human-readable location identifier (`string`).
+* _lat_ (approximate) latitude of the cherry trees (`double`).
+* _long_ (approximate) longitude of the cherry trees (`double`).
+* _alt_ (approximate) altitude of the cherry trees (`double`).
+* _year_ year of the observation (`integer`).
+* *bloom_date* date of peak bloom of the cherry trees (ISO 8601 date `string`). The "peak bloom date" may be defined differently for different sites
+* *bloom_doy* days since January 1st of the year until peak bloom (`integer`). January 1st corresponds to `1`.
+
+In R, the data files can be read with `read.csv()` and concatenated with the `bind_rows()` function:
+
+```{r}
+cherry <- read.csv("/Users/kaninoori/Downloads/washingtondc.csv") |> 
+  bind_rows(read.csv("/Users/kaninoori/Downloads/liestal.csv")) |> 
+  bind_rows(read.csv("/Users/kaninoori/Downloads/kyoto.csv")) |> 
+  bind_rows(read.csv("/Users/kaninoori/Downloads/vancouver.csv")) |> 
+  bind_rows(read.csv("/Users/kaninoori/Downloads/nyc.csv"))
+```
+
+For example, the latest 3 observations for each location can be extracted with:
+
+```{r}
+cherry |> 
+  group_by(location) |> 
+  slice_tail(n = 3)
+```
+
+## Visualizing the time series
+
+
+```{r}
+#| fig-width: 8
+#| fig-height: 3
+#| out-width: 100%
+#| fig-cap: |
+#|   Time series of peak bloom of cherry trees since 1880 at four different sites.
+cherry |> 
+  filter(year >= 1880) |>
+  ggplot(aes(x = year, y = bloom_doy)) +
+  geom_point() +
+  geom_step(linetype = 'dotted', color = 'gray50') +
+  scale_x_continuous(breaks = seq(1880, 2020, by = 20)) +
+  facet_grid(cols = vars(str_to_title(location))) +
+  labs(x = "Year", y = "Peak bloom (days since Jan 1st)")
+```
+
+## Predicting the peak bloom
+
+A simple method to predict peak bloom date in the future is to fit a least-squares line through the observed dates and extrapolate the regression function.
+We want to have a separate line for each location, hence we tell R to estimate _interaction_ effects.
+We only use data from 1880 to fit the trends, as prior data may not be as reliable/relevant.
+Since for New York City we only have one observed bloom date, which is not enough to fit a linear regression model, we will omit the site from this simple analysis.
+
+```{r}
+target_year <- 2026
+fit_model <- lm(bloom_doy ~ location + year + I(year^2),
+                data = cherry,
+                subset = year >= 1880)
+prediction_grid <- tibble(
+  location = unique(cherry$location),
+  year = target_year
+)
+predictions <- prediction_grid |>
+  bind_cols(
+    predict(
+      fit_model,
+      newdata = prediction_grid,
+      interval = "prediction",
+      level = 0.90
+    )
+  ) |>
+  rename(
+    prediction = fit,
+    lower = lwr,
+    upper = upr
+  )
+doy_to_date <- function (year, doy) {
+  strptime(paste(year, round(doy), sep = '-'), '%Y-%j') |>
+    strftime('%Y-%m-%d')
+}
+final_predictions <- predictions |>
+  mutate(
+    prediction_round = round(prediction),
+    lower_round = floor(lower),
+    upper_round = ceiling(upper),
+    predicted_date = doy_to_date(year, prediction_round)
+  )
+final_predictions
+```
+
+This simple linear regression functions suggest a trend toward earlier peak bloom at the sites.
+We can compute the actual predictions using the `predict()` function and 
+
+```{r}
+
+#| fig-width: 8
+#| fig-height: 3
+#| out-width: 100%
+#| fig-cap: |
+#|   Fitted bloom timing and 90% prediction intervals from a quadratic regression model
+#|   (location effects + year + year^2), shown with recent observed bloom dates.
+
+target_year <- 2026
+fit_model <- lm(bloom_doy ~ location + year + I(year^2),
+                data = cherry,
+                subset = year >= 1880)
+
+pred_grid <- expand_grid(
+  location = unique(cherry$location),
+  year = 1880:target_year
+)
+
+predictions <- pred_grid |>
+  bind_cols(
+    predict(fit_model, newdata = pred_grid,
+            interval = "prediction", level = 0.90)
+  ) |>
+  rename(prediction = fit, lower = lwr, upper = upr)
+cherry |>
+  filter(year >= 2015) |>
+  right_join(predictions, by = c("location", "year")) |>
+  ggplot(aes(x = year, y = prediction, ymin = lower, ymax = upper)) +
+  geom_line(linewidth = 1) +
+  geom_ribbon(color = "black", linetype = "22", linewidth = 0.8, fill = NA) +
+  geom_point(aes(y = bloom_doy)) +
+  facet_grid(cols = vars(str_to_title(location))) +
+  labs(x = "Year", y = "Peak bloom (days since Jan 1st)")
+```
+
+Based on this very simple model, the peak bloom dates at these sites are:
+
+```{r}
+doy_to_date <- function (year, doy) {
+  strptime(paste(year, round(doy), sep = '-'), '%Y-%j') |>
+    strftime('%Y-%m-%d')
+}
+
+final_predictions <- predictions |>
+  filter(year == 2026) |>
+  mutate(
+    prediction_round = round(prediction),
+    lower_round = floor(lower),
+    upper_round = ceiling(upper),
+    predicted_date = doy_to_date(year, prediction_round)
+  ) |>
+  select(location, predicted_date, lower_round, upper_round)
+
+final_predictions
+```
+
+## Extrapolating to Vancouver, BC and New York City
+
+For the cherry trees in Vancouver, BC and New York City few historical observations are available.
+This shows in the simple analysis above in the very wide prediction interval.
+The trees in Vancouver, BC are located approximately at 49.2236916°N (latitude), -123.1636251°E (longitude), 24 meters above sea levels (altitude).
+Casual observations for Vancouver, BC have been recorded in the way of photos posted to the [VCBF Neighbourhood Blog for Kerrisdale](https://forums.botanicalgarden.ubc.ca/threads/kerrisdale.36008/).
+You can search the forum for the keywords "Akebono" (i.e., the name of the cultivar) and "Maple Grove Park" (i.e., the location of the trees).
+
+We need to *extrapolate* from what we have learned about the peak bloom dates in the other locations to Vancouver and NYC.
+The simple model we have fitted above, however, does not allow us to transfer any knowledge from the other sites -- we have only used the history trend at the respective sites.
+
+Although the climate in Vancouver and NYC is different from the other locations, the simplest way to borrow information from the other locations is to average across these three sites.
+Hence, we want to fit a straight line through the peak bloom dates, ignoring the actual site:
+
+```{r}
+final_predictions |> 
+  filter(location == "vancouver")
+```
+
+Not surprisingly, the predicted peak bloom date for Vancouver and NYC is now very similar to the other 3 sites:
+```{r}
+predictions_vancouver
+```
+
+We can check the predictions against the data from previous competition years.
+```{r}
+#| fig-width: 8
+#| fig-height: 3
+#| out-width: 100%
+#| fig-cap: |
+#|   Observed bloom dates and 90% prediction intervals for Vancouver from the combined quadratic model.
+predictions |>
+  filter(location == "vancouver", year >= 2015) |>
+  left_join(cherry, by = c("location", "year")) |>
+  ggplot(aes(x = year, y = prediction, ymin = lower, ymax = upper)) +
+  geom_line(linewidth = 1) +
+  geom_ribbon(color = "black", linetype = "22", linewidth = 0.8, fill = NA) +
+  geom_point(aes(y = bloom_doy)) +
+  scale_x_continuous(breaks = 2015:2026) +
+  labs(x = "Year", y = "Peak bloom (days since Jan 1st)")
+```
+
+
+## Extrapolating to New York City, NY using USA-NPN data
+
+Similar to Vancouver, BC, only few historical observations are available for our location in New York City, NY.
+There are some historical observations dating back to 2019 in the data provided by USA-NPN.
+The Washington Square Park has site id 32789 and the Yoshino cherry you should predict has species id 228.
+
+```{r}
+final_predictions |>
+  filter(location == "newyorkcity")
+```
+
+## Submission
+
+To submit your entries, enter the predicted bloom dates from your models in the submission form.
+
+```{r}
+submission <- final_predictions |>
+  select(
+    location,
+    predicted_bloom_date = predicted_date,
+    pi_lower_doy = lower_round,
+    pi_upper_doy = upper_round
+  )
+
+submission
+
+```
+
+
+
